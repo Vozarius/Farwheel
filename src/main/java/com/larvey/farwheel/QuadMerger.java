@@ -26,7 +26,7 @@ public class QuadMerger {
 	private static final float MAX_PAINTED_SIZE = 4;
 
 	/** Only quads in the same group can join */
-	private record Group(TextureAtlasSprite sprite, int color, EDhApiDirection cullSide, int normalX, int normalY, int normalZ, int distance) {}
+	private record Group(TextureAtlasSprite sprite, int color, Quad.Alpha alpha, EDhApiDirection cullSide, int normalX, int normalY, int normalZ, int distance) {}
 
 	/** An outline corner and its UV */
 	private record Corner(Vector3f position, Vector2f uv) {}
@@ -51,12 +51,11 @@ public class QuadMerger {
 	private static List<Quad> mergeWith(List<Quad> quads, boolean allowPainting) {
 		Map<Group, List<Quad>> groups = new LinkedHashMap<>();
 		for (Quad quad : quads) {
-			groups.computeIfAbsent(groupOf(quad, allowPainting), group -> new ArrayList<>()).add(quad);
+			// A gradient needs its original vertices.
+			groups.computeIfAbsent(quad.cornerColors() == null ? groupOf(quad, allowPainting) : null, group -> new ArrayList<>()).add(quad);
 		}
 		List<Quad> merged = new ArrayList<>();
-		for (List<Quad> group : groups.values()) {
-			merged.addAll(mergeGroup(group, allowPainting));
-		}
+		groups.forEach((key, group) -> merged.addAll(key == null ? group : mergeGroup(group, allowPainting && key.alpha() == Quad.Alpha.LEGACY)));
 		return merged;
 	}
 
@@ -64,9 +63,10 @@ public class QuadMerger {
 	private static Group groupOf(Quad quad, boolean allowPainting) {
 		Vector3f normal = quad.normal().normalize();
 		float distance = normal.dot(quad.corners()[0]);
-		TextureAtlasSprite sprite = allowPainting ? null : quad.sprite();
-		int color = allowPainting ? 0 : quad.color();
-		return new Group(sprite, color, quad.cullSide(), Math.round(normal.x * 1000), Math.round(normal.y * 1000), Math.round(normal.z * 1000), Math.round(distance * 1000));
+		boolean paint = allowPainting && quad.alpha() == Quad.Alpha.LEGACY;
+		TextureAtlasSprite sprite = paint ? null : quad.sprite();
+		int color = paint ? 0 : quad.color();
+		return new Group(sprite, color, quad.alpha(), quad.cullSide(), Math.round(normal.x * 1000), Math.round(normal.y * 1000), Math.round(normal.z * 1000), Math.round(distance * 1000));
 	}
 
 	/** Keep joining until nothing joins */
@@ -205,7 +205,7 @@ public class QuadMerger {
 			corners[corner] = source.position();
 			uvs[corner] = source.uv();
 		}
-		return new Quad(corners, uvs, style.sprite(), style.color(), style.cullSide(), paintedFrom);
+		return new Quad(corners, uvs, style.sprite(), style.color(), style.cullSide(), paintedFrom, style.alpha(), null);
 	}
 
 	/** Same spot */

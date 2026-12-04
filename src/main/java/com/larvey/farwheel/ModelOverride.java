@@ -2,6 +2,9 @@ package com.larvey.farwheel;
 
 import com.larvey.farwheel.copycats.CopycatsFixes;
 import com.larvey.farwheel.create.CreateFixes;
+import com.larvey.farwheel.mixin.ModelBlockRendererAccess;
+import com.mojang.blaze3d.vertex.PoseStack;
+import com.mojang.blaze3d.vertex.VertexConsumer;
 import com.seibel.distanthorizons.api.enums.rendering.EDhApiDirection;
 import com.seibel.distanthorizons.api.methods.events.abstractEvents.DhApiBlockModelOverrideEvent;
 import com.seibel.distanthorizons.api.methods.events.sharedParameterObjects.DhApiEventParam;
@@ -12,6 +15,7 @@ import dev.engine_room.flywheel.lib.memory.MemoryBlock;
 import dev.engine_room.flywheel.lib.vertex.FullVertexView;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.renderer.RenderType;
 import net.minecraft.client.renderer.block.model.BakedQuad;
 import net.minecraft.client.renderer.texture.AbstractTexture;
 import net.minecraft.client.renderer.texture.MissingTextureAtlasSprite;
@@ -23,6 +27,7 @@ import net.minecraft.core.Direction;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.util.FastColor;
 import net.minecraft.util.RandomSource;
+import net.minecraft.world.level.BlockAndTintGetter;
 import net.minecraft.world.level.block.EntityBlock;
 import net.minecraft.world.level.block.RenderShape;
 import net.minecraft.world.level.block.entity.BlockEntity;
@@ -38,54 +43,109 @@ import java.util.List;
 
 /** Swaps DH's model for the block model plus its Flywheel parts */
 public class ModelOverride extends DhApiBlockModelOverrideEvent {
+	private static final Direction[] SIDES = {Direction.DOWN, Direction.UP, Direction.NORTH, Direction.SOUTH, Direction.WEST, Direction.EAST, null};
+
 	/** Builds the DH model for one block state */
 	@Override
 	public void onBlockModelOverridden(DhApiEventParam<EventParam> event) {
 		if (!Config.ENABLED.get()) {
 			return;
 		}
-		BlockState blockState = (BlockState) event.value.getBlockStateWrapper().getWrappedMcObject();
+		DynamicModel.Rendered rendered = DynamicModel.rendered(event.value.getBlockStateWrapper());
+		if (rendered != null) {
+			replaceQuads(event.value, rendered.quads());
+			return;
+		}
+		if (!(event.value.getBlockStateWrapper().getWrappedMcObject() instanceof BlockState blockState)) {
+			return;
+		}
 		ClientLevel level = Minecraft.getInstance().level;
 		if (level == null) {
 			return;
 		}
 		// Speedometer needs a level and pos to get its quads
-		BlockEntity blockEntity = ((EntityBlock) blockState.getBlock()).newBlockEntity(new BlockPos(0, 10000, 0), blockState);
+		BlockEntity blockEntity = blockState.getBlock() instanceof EntityBlock block
+			? block.newBlockEntity(new BlockPos(0, 10000, 0), blockState) : null;
 		if (blockEntity != null) {
 			// Speedometer needs a level and pos to get its quads
 			blockEntity.setLevel(level);
 		}
 		ModelData modelData = blockEntity == null ? ModelData.EMPTY : blockEntity.getModelData();
+		BakedModel model = Minecraft.getInstance().getBlockRenderer().getBlockModel(blockState);
 		// Copycats+ only finishes its model data with a level, like the game does
 		if (blockEntity != null && ModList.get().isLoaded("copycats") && CopycatsFixes.takesOver(blockState)) {
-			modelData = Minecraft.getInstance().getBlockRenderer().getBlockModel(blockState).getModelData(level, blockEntity.getBlockPos(), blockState, modelData);
+			modelData = model.getModelData(level, blockEntity.getBlockPos(), blockState, modelData);
 		}
-		VisualRecorder recorder = new VisualRecorder(blockState, blockEntity);
-
 		List<Quad> quads = new ArrayList<>();
 		if (blockState.getRenderShape() == RenderShape.MODEL) {
-			BakedModel blockModel = Minecraft.getInstance().getBlockRenderer().getBlockModel(blockState);
-			List<Direction> sides = new ArrayList<>(List.of(Direction.values()));
-			// Quads that aren't on a side
-			sides.add(null);
-			for (Direction side : sides) {
-				for (BakedQuad bakedQuad : blockModel.getQuads(blockState, side, RandomSource.create(), modelData, null)) {
-					Vector3f[] corners = new Vector3f[4];
-					Vector2f[] uvs = new Vector2f[4];
-					for (int corner = 0; corner < 4; corner++) {
-						// Position is at 0, UV at 4
-						int[] vertices = bakedQuad.getVertices();
-						corners[corner] = new Vector3f(Float.intBitsToFloat(vertices[corner * 8]), Float.intBitsToFloat(vertices[corner * 8 + 1]), Float.intBitsToFloat(vertices[corner * 8 + 2]));
-						uvs[corner] = new Vector2f(bakedQuad.getSprite().getUOffset(Float.intBitsToFloat(vertices[corner * 8 + 4])), bakedQuad.getSprite().getVOffset(Float.intBitsToFloat(vertices[corner * 8 + 5])));
+			addBakedQuads(quads, blockState, model, modelData, null, null, null, RandomSource.create(), blockState.getSeed(BlockPos.ZERO));
+		}
+		List<DhApiModelQuad> modelQuads;
+		synchronized (DhQuads.ATLAS_LOCK) {
+			addVisualQuads(quads, blockState, blockEntity, model, modelData);
+			fixCreateQuads(blockState, quads);
+			modelQuads = mergeIfAllowed(blockState, quads).stream().map(DhQuads::modelQuad).toList();
+		}
+		replaceQuads(event.value, modelQuads);
+	}
+
+	/** Uses the same seed, model data and layer queries as the normal chunk renderer. */
+	static List<Quad> capture(BlockAndTintGetter view, BlockPos pos, BlockState state, BakedModel model, ModelData data, BlockEntity entity) {
+		List<Quad> quads = new ArrayList<>();
+		if (state.getRenderShape() == RenderShape.MODEL) {
+			long seed = state.getSeed(pos);
+			RandomSource random = RandomSource.create(seed);
+			for (RenderType layer : model.getRenderTypes(state, random, data)) {
+				addBakedQuads(quads, state, model, data, view, pos, layer, random, seed);
+			}
+		}
+		addVisualQuads(quads, state, entity, model, data);
+		fixCreateQuads(state, quads);
+		return quads;
+	}
+
+	private static void addBakedQuads(List<Quad> quads, BlockState state, BakedModel model, ModelData data,
+									 BlockAndTintGetter view, BlockPos pos, RenderType layer, RandomSource random, long seed) {
+		Quad.Alpha alpha = layer == null ? Quad.Alpha.LEGACY
+			: layer == RenderType.solid() ? Quad.Alpha.OPAQUE
+			: layer == RenderType.cutout() || layer == RenderType.cutoutMipped() ? Quad.Alpha.CUTOUT : Quad.Alpha.TRANSLUCENT;
+		QuadTint tint = view == null ? null : new QuadTint();
+		for (Direction side : SIDES) {
+			random.setSeed(seed);
+			for (BakedQuad baked : model.getQuads(state, side, random, data, layer)) {
+				Vector3f[] corners = new Vector3f[4];
+				Vector2f[] uvs = new Vector2f[4];
+				int[] vertices = baked.getVertices();
+				TextureAtlasSprite sprite = baked.getSprite();
+				for (int corner = 0; corner < 4; corner++) {
+					int vertex = corner * 8;
+					corners[corner] = new Vector3f(Float.intBitsToFloat(vertices[vertex]), Float.intBitsToFloat(vertices[vertex + 1]), Float.intBitsToFloat(vertices[vertex + 2]));
+					uvs[corner] = new Vector2f(sprite.getUOffset(Float.intBitsToFloat(vertices[vertex + 4])), sprite.getVOffset(Float.intBitsToFloat(vertices[vertex + 5])));
+				}
+				EDhApiDirection cull = side == null ? (view == null ? DhQuads.cullSide(corners) : null) : EDhApiDirection.valueOf(side.name());
+				if (tint == null) {
+					int color = baked.isTinted() ? FastColor.ARGB32.opaque(Minecraft.getInstance().getBlockColors().getColor(state, null, null, baked.getTintIndex())) : -1;
+					quads.add(new Quad(corners, uvs, sprite, color, cull));
+				} else {
+					int color = tint.resolve(baked, state, view, pos);
+					int[] colors = new int[4];
+					for (int i = 0; i < 4; i++) {
+						colors[i] = FastColor.ARGB32.multiply(color, FastColor.ABGR32.fromArgb32(vertices[i * 8 + 3]));
 					}
-					int tint = bakedQuad.isTinted() ? Minecraft.getInstance().getBlockColors().getColor(blockState, null, null, bakedQuad.getTintIndex()) | 0xFF000000 : -1;
-					quads.add(new Quad(corners, uvs, bakedQuad.getSprite(), tint, side == null ? DhQuads.cullSide(corners) : EDhApiDirection.valueOf(side.name())));
+					boolean uniform = colors[0] == colors[1] && colors[0] == colors[2] && colors[0] == colors[3];
+					quads.add(new Quad(corners, uvs, sprite, colors[0], cull, List.of(), alpha, uniform ? null : colors));
 				}
 			}
 		}
+	}
 
+	private static void addVisualQuads(List<Quad> quads, BlockState blockState, BlockEntity blockEntity, BakedModel model, ModelData modelData) {
+		VisualRecorder recorder = new VisualRecorder(blockState, blockEntity);
+		if (recorder.instances.isEmpty()) {
+			return;
+		}
 		// Fallback when the texture isn't in an atlas
-		TextureAtlasSprite particle = Minecraft.getInstance().getBlockRenderer().getBlockModel(blockState).getParticleIcon(modelData);
+		TextureAtlasSprite particle = model.getParticleIcon(modelData);
 		for (int i = 0; i < recorder.instances.size(); i++) {
 			if (!recorder.instances.get(i).handle().isVisible()) {
 				continue;
@@ -130,20 +190,49 @@ public class ModelOverride extends DhApiBlockModelOverrideEvent {
 			}
 		}
 
+	}
+
+	private static void fixCreateQuads(BlockState blockState, List<Quad> quads) {
 		if (ModList.get().isLoaded("create")) {
 			quads.removeIf(quad -> !CreateFixes.keepsQuad(blockState, quad));
 			quads.replaceAll(quad -> CreateFixes.fixQuad(blockState, quad));
 		}
 
-		List<DhApiModelQuad> modelQuads = new ArrayList<>();
-		for (Quad quad : mergeIfAllowed(blockState, quads)) {
-			modelQuads.add(DhQuads.modelQuad(quad));
-		}
+	}
+
+	private static void replaceQuads(EventParam event, List<DhApiModelQuad> quads) {
 		// Clear last so DH keeps its model if something breaks
-		event.value.clearQuads();
-		for (DhApiModelQuad modelQuad : modelQuads) {
-			event.value.addQuad(modelQuad);
+		event.clearQuads();
+		quads.forEach(event::addQuad);
+	}
+
+	/** Runs the vanilla tint hook, including renderer mixins that inspect the original quad. */
+	private static final class QuadTint implements VertexConsumer {
+		private final PoseStack.Pose pose = new PoseStack().last();
+		private int color;
+
+		int resolve(BakedQuad quad, BlockState state, BlockAndTintGetter view, BlockPos pos) {
+			if (!quad.isTinted()) {
+				return -1;
+			}
+			color = -1;
+			ModelBlockRendererAccess renderer = (ModelBlockRendererAccess) Minecraft.getInstance().getBlockRenderer().getModelRenderer();
+			renderer.farwheel$putQuadData(view, state, pos, this, pose, quad, 1, 1, 1, 1, 0, 0, 0, 0, 0);
+			return color;
 		}
+
+		@Override
+		public void putBulkData(PoseStack.Pose pose, BakedQuad quad, float[] brightness, float red, float green, float blue,
+								float alpha, int[] light, int overlay, boolean readAlpha) {
+			color = FastColor.ARGB32.colorFromFloat(alpha, red, green, blue);
+		}
+
+		@Override public VertexConsumer addVertex(float x, float y, float z) { return this; }
+		@Override public VertexConsumer setColor(int r, int g, int b, int a) { return this; }
+		@Override public VertexConsumer setUv(float u, float v) { return this; }
+		@Override public VertexConsumer setUv1(int u, int v) { return this; }
+		@Override public VertexConsumer setUv2(int u, int v) { return this; }
+		@Override public VertexConsumer setNormal(float x, float y, float z) { return this; }
 	}
 
 	/** Never merge vanilla blocks */

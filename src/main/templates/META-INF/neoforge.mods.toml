@@ -15,6 +15,9 @@ Flywheel → Distant Horizon block model compatibility layer
 Source: https://github.com/LarveyOfficial/Farwheel
 '''
 
+[[mixins]]
+    config="farwheel.mixins.json"
+
 [[dependencies."${mod_id}"]]
     modId="neoforge"
     type="required"
@@ -30,7 +33,7 @@ Source: https://github.com/LarveyOfficial/Farwheel
 [[dependencies."${mod_id}"]]
     modId="distanthorizons"
     type="required"
-    versionRange="[3.4.0-RC1,)"
+    versionRange="[3.4.0,)"
     ordering="NONE"
     side="CLIENT"
 [[dependencies."${mod_id}"]]

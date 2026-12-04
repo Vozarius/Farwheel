@@ -10,12 +10,15 @@ import org.joml.Vector2f;
 import org.joml.Vector3f;
 
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
 /** Turns our quads into DH quads */
 public class DhQuads {
+	/** Atlas images must stay alive while a DH worker samples a sprite. */
+	public static final Object ATLAS_LOCK = new Object();
 	/** A point on one of an original quad's triangles */
 	private record Spot(Quad original, int[] triangle, float[] weights) {}
 
@@ -89,7 +92,7 @@ public class DhQuads {
 			z[corner] = quad.corners()[corner].z;
 		}
 		// Painted tiles cover the whole quad
-		if (quad.isPainted()) {
+		if (quad.isPainted() || quad.cornerColors() != null) {
 			float[] tileU = {0, 0, 1, 1};
 			float[] tileV = {0, 1, 1, 0};
 			return new DhApiModelQuad(x, y, z, tileU, tileV, paintedPixels(quad), quad.cullSide());
@@ -118,7 +121,7 @@ public class DhQuads {
 			for (int pixelY = 0; pixelY < 16; pixelY++) {
 				float spriteU = minU + (pixelX + 0.5f) / 16 * (maxU - minU);
 				float spriteV = minV + (pixelY + 0.5f) / 16 * (maxV - minV);
-				pixels[pixelY * 16 + pixelX] = texelColor(sprite, spriteU, spriteV, quad.color());
+				pixels[pixelY * 16 + pixelX] = texelColor(sprite, spriteU, spriteV, quad.color(), quad.alpha());
 			}
 		}
 		return new DhApiModelQuad(x, y, z, tileU, tileV, pixels, quad.cullSide());
@@ -126,17 +129,105 @@ public class DhQuads {
 
 	/** Reads a texel and tints it */
 	@SuppressWarnings("resource")
-	private static int texelColor(TextureAtlasSprite sprite, float u, float v, int color) {
+	private static int texelColor(TextureAtlasSprite sprite, float u, float v, int color, Quad.Alpha alpha) {
 		// The atlas owns these, never close them
 		int texelX = Math.clamp((int) (u * sprite.contents().width()), 0, sprite.contents().width() - 1);
 		int texelY = Math.clamp((int) (v * sprite.contents().height()), 0, sprite.contents().height() - 1);
 		// MC is ABGR, DH wants ARGB
 		int abgr = sprite.contents().getOriginalImage().getPixelRGBA(texelX, texelY);
-		// MC cuts out nearly clear pixels, DH only cuts out fully clear ones
-		if (FastColor.ABGR32.alpha(abgr) < 26) {
-			return 0;
+		int argb = FastColor.ARGB32.multiply(FastColor.ABGR32.fromArgb32(abgr), color);
+		int opacity = FastColor.ARGB32.alpha(argb);
+		return switch (alpha) {
+			case OPAQUE -> FastColor.ARGB32.opaque(argb);
+			case CUTOUT -> opacity < 26 ? 0 : FastColor.ARGB32.opaque(argb);
+			case TRANSLUCENT -> argb;
+			case LEGACY -> opacity < 26 ? 0 : argb;
+		};
+	}
+
+	public static int[] spritePixels(TextureAtlasSprite sprite) {
+		int[] pixels = new int[256];
+		for (int v = 0; v < 16; v++) {
+			for (int u = 0; u < 16; u++) {
+				pixels[v * 16 + u] = texelColor(sprite, (u + 0.5f) / 16, (v + 0.5f) / 16, -1, Quad.Alpha.TRANSLUCENT);
+			}
 		}
-		return FastColor.ARGB32.multiply(FastColor.ARGB32.color(FastColor.ABGR32.alpha(abgr), FastColor.ABGR32.red(abgr), FastColor.ABGR32.green(abgr), FastColor.ABGR32.blue(abgr)), color);
+		return pixels;
+	}
+
+	/** Approximates a coarse LOD face from the same model seen at block detail. */
+	static int[] facePixels(List<Quad> quads, EDhApiDirection side) {
+		record Projection(Quad quad, Vector3f[] corners, float depth) {}
+		List<Projection> projections = new ArrayList<>();
+		for (Quad quad : quads) {
+			if (quad.normal().dot(side.x, side.y, side.z) <= 1e-6f) {
+				continue;
+			}
+			Vector3f[] corners = new Vector3f[4];
+			float depth = 0;
+			for (int i = 0; i < 4; i++) {
+				Vector3f p = quad.corners()[i];
+				depth += p.dot(side.x, side.y, side.z);
+				corners[i] = switch (side) {
+					case UP -> new Vector3f(p.x, p.z, 0);
+					case DOWN -> new Vector3f(p.x, 1 - p.z, 0);
+					case NORTH -> new Vector3f(1 - p.x, 1 - p.y, 0);
+					case SOUTH -> new Vector3f(p.x, 1 - p.y, 0);
+					case WEST -> new Vector3f(p.z, 1 - p.y, 0);
+					case EAST -> new Vector3f(1 - p.z, 1 - p.y, 0);
+				};
+			}
+			projections.add(new Projection(quad, corners, depth));
+		}
+		projections.sort(Comparator.comparingDouble(Projection::depth));
+		int[] pixels = new int[256];
+		for (Projection projection : projections) {
+			for (int[] triangle : TRIANGLES) {
+				rasterize(projection.quad(), projection.corners(), triangle, pixels);
+			}
+		}
+		return pixels;
+	}
+
+	private static void rasterize(Quad quad, Vector3f[] corners, int[] triangle, int[] pixels) {
+		Vector3f a = corners[triangle[0]];
+		Vector3f b = corners[triangle[1]];
+		Vector3f c = corners[triangle[2]];
+		float area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+		if (Math.abs(area) < 1e-6f) {
+			return;
+		}
+		int minX = Math.clamp((int) Math.floor(Math.min(a.x, Math.min(b.x, c.x)) * 16), 0, 16);
+		int maxX = Math.clamp((int) Math.ceil(Math.max(a.x, Math.max(b.x, c.x)) * 16), 0, 16);
+		int minY = Math.clamp((int) Math.floor(Math.min(a.y, Math.min(b.y, c.y)) * 16), 0, 16);
+		int maxY = Math.clamp((int) Math.ceil(Math.max(a.y, Math.max(b.y, c.y)) * 16), 0, 16);
+		for (int y = minY; y < maxY; y++) {
+			for (int x = minX; x < maxX; x++) {
+				float u = (x + 0.5f) / 16 - a.x;
+				float v = (y + 0.5f) / 16 - a.y;
+				float wb = (u * (c.y - a.y) - v * (c.x - a.x)) / area;
+				float wc = ((b.x - a.x) * v - (b.y - a.y) * u) / area;
+				float wa = 1 - wb - wc;
+				// The second triangle shares the 0-2 edge. Blend pixels on that edge once.
+				if (wa >= 0 && wb >= 0 && wc >= 0 && (triangle == TRIANGLES[0] || wb > 0)) {
+					int pixel = y * 16 + x;
+					pixels[pixel] = over(sample(quad, triangle, wa, wb, wc), pixels[pixel]);
+				}
+			}
+		}
+	}
+
+	private static int over(int source, int dest) {
+		int alpha = FastColor.ARGB32.alpha(source);
+		if (alpha == 0) {
+			return dest;
+		}
+		int background = FastColor.ARGB32.alpha(dest) * (255 - alpha) / 255;
+		int total = alpha + background;
+		return FastColor.ARGB32.color(total,
+			(FastColor.ARGB32.red(source) * alpha + FastColor.ARGB32.red(dest) * background) / total,
+			(FastColor.ARGB32.green(source) * alpha + FastColor.ARGB32.green(dest) * background) / total,
+			(FastColor.ARGB32.blue(source) * alpha + FastColor.ARGB32.blue(dest) * background) / total);
 	}
 
 	/** Paints the tile from the original quads */
@@ -145,7 +236,7 @@ public class DhQuads {
 		for (int pixelX = 0; pixelX < 16; pixelX++) {
 			for (int pixelY = 0; pixelY < 16; pixelY++) {
 				Vector3f point = pointOnTile(quad.corners(), (pixelX + 0.5f) / 16, (pixelY + 0.5f) / 16);
-				Spot spot = closestSpot(quad.paintedFrom(), point);
+				Spot spot = closestSpot(quad.originals(), point);
 				pixels[pixelY * 16 + pixelX] = spot == null ? 0 : colorAt(spot);
 			}
 		}
@@ -202,20 +293,23 @@ public class DhQuads {
 
 	/** Texture color at that spot */
 	private static int colorAt(Spot spot) {
-		float u = 0;
-		float v = 0;
-		float total = 0;
-		for (int i = 0; i < 3; i++) {
-			float weight = Math.max(0, spot.weights()[i]);
-			Vector2f uv = spot.original().uvs()[spot.triangle()[i]];
-			u += weight * uv.x;
-			v += weight * uv.y;
-			total += weight;
+		float a = Math.max(0, spot.weights()[0]);
+		float b = Math.max(0, spot.weights()[1]);
+		float c = Math.max(0, spot.weights()[2]);
+		float total = a + b + c;
+		return sample(spot.original(), spot.triangle(), a / total, b / total, c / total);
+	}
+
+	private static int sample(Quad quad, int[] triangle, float a, float b, float c) {
+		Vector2f first = quad.uvs()[triangle[0]];
+		Vector2f second = quad.uvs()[triangle[1]];
+		Vector2f third = quad.uvs()[triangle[2]];
+		int color = quad.color();
+		if (quad.cornerColors() != null) {
+			int[] colors = quad.cornerColors();
+			int ab = (a + b == 0) ? colors[triangle[0]] : FastColor.ARGB32.lerp(b / (a + b), colors[triangle[0]], colors[triangle[1]]);
+			color = FastColor.ARGB32.lerp(c, ab, colors[triangle[2]]);
 		}
-		if (total > 0) {
-			u /= total;
-			v /= total;
-		}
-		return texelColor(spot.original().sprite(), u, v, spot.original().color());
+		return texelColor(quad.sprite(), a * first.x + b * second.x + c * third.x, a * first.y + b * second.y + c * third.y, color, quad.alpha());
 	}
 }

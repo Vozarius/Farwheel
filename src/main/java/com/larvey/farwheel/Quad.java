@@ -8,10 +8,19 @@ import org.joml.Vector3f;
 import java.util.List;
 
 /** One quad, plus the originals if it got painted */
-public record Quad(Vector3f[] corners, Vector2f[] uvs, TextureAtlasSprite sprite, int color, EDhApiDirection cullSide, List<Quad> paintedFrom) {
+public record Quad(Vector3f[] corners, Vector2f[] uvs, TextureAtlasSprite sprite, int color, EDhApiDirection cullSide,
+				   List<Quad> paintedFrom, Alpha alpha, int[] cornerColors) {
+	public enum Alpha {
+		LEGACY, OPAQUE, CUTOUT, TRANSLUCENT
+	}
+
 	/** Normal quad, not painted */
 	public Quad(Vector3f[] corners, Vector2f[] uvs, TextureAtlasSprite sprite, int color, EDhApiDirection cullSide) {
 		this(corners, uvs, sprite, color, cullSide, List.of());
+	}
+
+	public Quad(Vector3f[] corners, Vector2f[] uvs, TextureAtlasSprite sprite, int color, EDhApiDirection cullSide, List<Quad> paintedFrom) {
+		this(corners, uvs, sprite, color, cullSide, paintedFrom, Alpha.LEGACY, null);
 	}
 
 	/** Not normalized */
