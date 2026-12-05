@@ -36,19 +36,10 @@ public class Farwheel {
 		container.registerConfig(ModConfig.Type.CLIENT, Config.SPEC);
 		container.registerExtensionPoint(IConfigScreenFactory.class, ConfigurationScreen::new);
 		// Tell DH to reload LODs when settings change
-		modBus.addListener((ModConfigEvent.Reloading event) -> Minecraft.getInstance().execute(() -> {
-			DynamicModels.resourcesReloaded();
-			if (DhApi.Delayed.renderProxy != null) {
-				DhApi.Delayed.renderProxy.clearRenderDataCache();
-			}
-		}));
+		modBus.addListener((ModConfigEvent.Reloading event) -> Minecraft.getInstance().execute(Farwheel::reloadModels));
 		modBus.addListener((TextureAtlasStitchedEvent event) -> DynamicModel.atlasStitched(event.getAtlas()));
-		modBus.addListener((RegisterClientReloadListenersEvent event) -> event.registerReloadListener((ResourceManagerReloadListener) resources -> {
-			DynamicModels.resourcesReloaded();
-			if (DhApi.Delayed.renderProxy != null) {
-				DhApi.Delayed.renderProxy.clearRenderDataCache();
-			}
-		}));
+		modBus.addListener((RegisterClientReloadListenersEvent event) ->
+			event.registerReloadListener((ResourceManagerReloadListener) resources -> reloadModels()));
 		NeoForge.EVENT_BUS.addListener(DynamicModels::onChunkLoad);
 		NeoForge.EVENT_BUS.addListener(EventPriority.HIGHEST, DynamicModels::onChunkUnload);
 		NeoForge.EVENT_BUS.addListener(DynamicModels::onLevelUnload);
@@ -64,6 +55,14 @@ public class Farwheel {
 		if (ModList.get().isLoaded("copycats")) {
 			DhApi.events.bind(DhApiBlockTextureOverrideEvent.class, new CopycatTexture());
 			DhApi.events.bind(DhApiBlockColorOverrideEvent.class, new CopycatColor());
+		}
+	}
+
+	private static void reloadModels() {
+		DynamicModels.resourcesReloaded();
+		// In the main menu DH has no world and skips its registry clear.
+		if (DhApi.Delayed.renderProxy == null || !DhApi.Delayed.renderProxy.clearRenderDataCache().success) {
+			DynamicModel.clearRenderCache();
 		}
 	}
 }

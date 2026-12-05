@@ -49,7 +49,7 @@ Use Java 21 and the Gradle wrapper. Place the [Distant Horizons 3.4.0](https://w
 
 ### Checking in game
 
-1. In a NeoForge 1.21.1 world with DH block models and textures enabled, place adjacent copycats with the same shape. Apply vanilla, Create and third-party materials, including a log, stained glass and an unpainted copycat. Use a double copycat slab to check two materials on one block.
-2. Lower the vanilla render distance and step outside it while keeping the blocks in DH's near LOD range. Check the original shape, the two halves of the slab, the log end grain, the tint and glass. Change one applied material and watch its LOD update.
+1. In a NeoForge 1.21.1 world with DH block models and textures enabled, place adjacent copycats with the same shape. Apply vanilla, Create and third-party materials, including a log and stained glass. Leave one copycat unpainted. Use a double copycat slab to check two materials on one block.
+2. Lower the vanilla render distance. Give Farwheel time to capture the blocks while their chunks are loaded, especially in dense builds. A quick flyby can leave some chunks showing their base materials until the next visit. Step outside vanilla range while keeping the blocks in DH's near LOD range. Check the original shape, the two halves of the slab, the log end grain, the tint and glass. Return, change one applied material and check its LOD again.
 3. Walk out of chunk range, return, then reopen the world from a fresh client. Reload resource packs with a pack that changes one of the source textures and compare the appearance again.
 4. Repeat with Copycats+ removed in a separate world. Check the existing Create and Flywheel models, such as a cogwheel or water wheel.

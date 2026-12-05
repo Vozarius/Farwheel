@@ -207,14 +207,10 @@ public final class DynamicModel {
 		int average = averageColor(model.stream().map(quad -> quad.argbPixels).toList(), translucent);
 		int[][] faces = new int[EDhApiDirection.values().length][];
 		for (EDhApiDirection direction : EDhApiDirection.values()) {
-			int[] pixels = DhQuads.facePixels(quads, direction);
-			if (averageColor(List.of(pixels), translucent) == 0) {
-				java.util.Arrays.fill(pixels, average);
-			}
-			faces[direction.ordinal()] = pixels;
+			faces[direction.ordinal()] = DhQuads.facePixels(quads, direction, average);
 		}
 		int top = averageColor(List.of(faces[EDhApiDirection.UP.ordinal()]), translucent);
-		return new Rendered(model, faces, top);
+		return new Rendered(model, faces, top == 0 ? average : top);
 	}
 
 	public static int averageColor(List<int[]> tiles, boolean translucent) {

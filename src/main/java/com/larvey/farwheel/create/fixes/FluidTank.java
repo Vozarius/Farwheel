@@ -53,7 +53,7 @@ public class FluidTank {
 		for (int corner = 0; corner < 4; corner++) {
 			uvs[corner] = new Vector2f((column + quad.uvs()[corner].x) / 4, (row + quad.uvs()[corner].y) / 4);
 		}
-		return new Quad(quad.corners(), uvs, sheet, quad.color(), quad.cullSide());
+		return new Quad(quad.corners(), uvs, sheet, quad.color(), quad.cullSide(), quad.paintedFrom(), quad.alpha(), quad.cornerColors());
 	}
 
 	/** Same tile rules as Create's rectangle connected textures */

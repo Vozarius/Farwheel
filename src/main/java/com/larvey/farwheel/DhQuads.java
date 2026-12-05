@@ -10,6 +10,7 @@ import org.joml.Vector2f;
 import org.joml.Vector3f;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
@@ -156,7 +157,7 @@ public class DhQuads {
 	}
 
 	/** Approximates a coarse LOD face from the same model seen at block detail. */
-	static int[] facePixels(List<Quad> quads, EDhApiDirection side) {
+	static int[] facePixels(List<Quad> quads, EDhApiDirection side, int fallbackColor) {
 		record Projection(Quad quad, Vector3f[] corners, float depth) {}
 		List<Projection> projections = new ArrayList<>();
 		for (Quad quad : quads) {
@@ -179,8 +180,12 @@ public class DhQuads {
 			}
 			projections.add(new Projection(quad, corners, depth));
 		}
-		projections.sort(Comparator.comparingDouble(Projection::depth));
 		int[] pixels = new int[256];
+		if (projections.isEmpty()) {
+			Arrays.fill(pixels, fallbackColor);
+			return pixels;
+		}
+		projections.sort(Comparator.comparingDouble(Projection::depth));
 		for (Projection projection : projections) {
 			for (int[] triangle : TRIANGLES) {
 				rasterize(projection.quad(), projection.corners(), triangle, pixels);

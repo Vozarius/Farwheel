@@ -40,14 +40,16 @@ repositories {
 }
 
 var distantHorizons = files('run/mods/DistantHorizons-3.4.0-1.21.1-fabric-neoforge.jar')
+var flywheel = 'dev.engine-room.flywheel:flywheel-neoforge-1.21.1:1.0.4'
 
 dependencies {
     compileOnly distantHorizons
-    compileOnly 'dev.engine-room.flywheel:flywheel-neoforge-1.21.1:1.0.4'
+    compileOnly flywheel
     compileOnly 'com.simibubi.create:create-1.21.1:6.0.10-281:slim'
     compileOnly files('run/mods/copycats-3.0.11+mc.1.21.1-neoforge.jar')
 
     testImplementation distantHorizons
+    testRuntimeOnly flywheel
     testImplementation 'org.junit.jupiter:junit-jupiter:5.11.4'
     testRuntimeOnly 'org.junit.platform:junit-platform-launcher:1.11.4'
 }
@@ -55,6 +57,10 @@ dependencies {
 tasks.named('test', Test) {
     useJUnitPlatform()
     workingDir layout.buildDirectory.get().asFile
+}
+
+tasks.named('jar', Jar) {
+    from('LICENSE') { into 'META-INF' }
 }
 
 var generateModMetadata = tasks.register("generateModMetadata", ProcessResources) {
