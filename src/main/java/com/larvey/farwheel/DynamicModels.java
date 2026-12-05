@@ -2,8 +2,6 @@ package com.larvey.farwheel;
 
 import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
-import com.google.common.collect.Interners;
-import com.google.common.collect.Interner;
 import com.seibel.distanthorizons.api.DhApi;
 import com.seibel.distanthorizons.api.interfaces.world.IDhApiLevelWrapper;
 import com.seibel.distanthorizons.core.wrapperInterfaces.block.IBlockStateWrapper;
@@ -12,6 +10,7 @@ import com.seibel.distanthorizons.core.wrapperInterfaces.world.ILevelWrapper;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMaps;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import net.minecraft.Util;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.resources.model.BakedModel;
@@ -30,6 +29,7 @@ import net.neoforged.neoforge.client.extensions.IBakedModelExtension;
 import net.neoforged.neoforge.client.model.data.ModelData;
 import net.neoforged.neoforge.event.level.ChunkEvent;
 import net.neoforged.neoforge.event.level.LevelEvent;
+import org.jetbrains.annotations.Nullable;
 
 import java.io.IOException;
 import java.lang.ref.WeakReference;
@@ -40,13 +40,20 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 
 /** Captures client model data on its owning thread before DH converts a chunk to its palette. */
 public final class DynamicModels {
-	private static final int CAPTURE_BATCH = 4;
-	private static final int UPDATE_BATCH = 24;
+	private static final long CAPTURE_BUDGET_NANOS = 1_000_000;
+	private static final long CAPTURE_INTERVAL_NANOS = 40_000_000;
+	private static final int ENCODE_BATCH = 32;
+	private static final int UPDATE_BATCH = 4;
 	private static final int MAX_CHUNK_SNAPSHOT_WEIGHT = 2 * 1024 * 1024;
-	private static final Interner<String> PAYLOADS = Interners.newWeakInterner();
+	private static final Cache<List<SavedModel.Surface>, String> ENCODED = CacheBuilder.newBuilder()
+		.maximumWeight(8 * 1024 * 1024)
+		.weigher((List<SavedModel.Surface> surfaces, String payload) -> 128 + surfaces.size() * 384 + payload.length() * 2)
+		.build();
 	private static final Map<BlockState, Boolean> CANDIDATES = new IdentityHashMap<>();
 	private static final ClassValue<Boolean> GATHERS_MODEL_DATA = new ClassValue<>() {
 		@Override
@@ -62,6 +69,93 @@ public final class DynamicModels {
 	private static volatile Session active;
 
 	private record Appearance(BlockState state, String payload) {}
+	private record Sample(long pos, BlockState state, List<SavedModel.Surface> surfaces) {}
+
+	/** The client walks the chunk. A single worker encodes each detached batch before the walk resumes. */
+	private static final class Capture {
+		final long key;
+		final Long2ObjectMap<Appearance> models = new Long2ObjectOpenHashMap<>();
+		final Set<String> payloads = new HashSet<>();
+		final BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+		int section;
+		int index;
+		int weight = 64;
+		boolean finished;
+		boolean tooLarge;
+		boolean discard;
+		CompletableFuture<Void> encoding;
+
+		Capture(long key) {
+			this.key = key;
+		}
+
+		boolean read(ClientLevel level, LevelChunk chunk, long deadline) {
+			List<Sample> batch = new ArrayList<>();
+			LevelChunkSection[] sections = chunk.getSections();
+			int minX = chunk.getPos().getMinBlockX(), minZ = chunk.getPos().getMinBlockZ();
+			boolean deferred = false;
+			scan:
+			while (section < sections.length && batch.size() < ENCODE_BATCH && System.nanoTime() - deadline < 0) {
+				LevelChunkSection blocks = sections[section];
+				if (index == 0 && (blocks.hasOnlyAir() || !blocks.maybeHas(DynamicModels::candidate))) {
+					section++;
+					continue;
+				}
+				int bottomY = chunk.getSectionYFromSectionIndex(section) << 4;
+				// Check the deadline after every model query and between short runs of ordinary block states.
+				for (int end = Math.min(4096, index + 64); index < end;) {
+					int x = index & 15, z = (index >> 4) & 15, y = index++ >> 8;
+					BlockState state = blocks.getBlockState(x, y, z);
+					if (candidate(state)) {
+						pos.set(minX + x, bottomY + y, minZ + z);
+						List<SavedModel.Surface> surfaces = sample(level, pos, state);
+						if (surfaces == null) {
+							index--;
+							deferred = true;
+							break scan;
+						}
+						if (!surfaces.isEmpty()) {
+							batch.add(new Sample(pos.asLong(), state, surfaces));
+						}
+						if (batch.size() == ENCODE_BATCH || System.nanoTime() - deadline >= 0) {
+							break;
+						}
+					}
+				}
+				if (index == 4096) {
+					index = 0;
+					section++;
+				}
+			}
+			finished = section == sections.length;
+			if (!batch.isEmpty()) {
+				encoding = CompletableFuture.runAsync(() -> encode(batch), Util.backgroundExecutor());
+			}
+			return deferred || encoding != null;
+		}
+
+		private void encode(List<Sample> batch) {
+			for (Sample sample : batch) {
+				String payload = ENCODED.asMap().computeIfAbsent(sample.surfaces(), surfaces -> {
+					try {
+						return SavedModel.encode(surfaces);
+					} catch (IOException error) {
+						DynamicModel.reportInvalid("Could not save the LOD model for " + sample.state() + " at " + BlockPos.of(sample.pos()), error);
+						return "";
+					}
+				});
+				if (!payload.isEmpty()) {
+					int addedWeight = 48 + (payloads.add(payload) ? 64 + payload.length() : 0);
+					if (weight + addedWeight > MAX_CHUNK_SNAPSHOT_WEIGHT) {
+						tooLarge = true;
+						return;
+					}
+					weight += addedWeight;
+					models.put(sample.pos(), new Appearance(sample.state(), payload));
+				}
+			}
+		}
+	}
 
 	public static final class Snapshot {
 		private final Long2ObjectMap<Appearance> models;
@@ -97,6 +191,8 @@ public final class DynamicModels {
 			.maximumWeight(16 * 1024 * 1024)
 			.weigher((Long pos, Snapshot snapshot) -> snapshot.weight)
 			.build();
+		Capture capture;
+		long captureAfter;
 		int ticks;
 		boolean reportedOversize;
 
@@ -133,13 +229,11 @@ public final class DynamicModels {
 		Session session = active;
 		if (session != null && event.getLevel() == session.client.get() && Minecraft.getInstance().isSameThread()) {
 			long key = event.getChunk().getPos().toLong();
-			if (session.captures.remove(key) && event.getChunk() instanceof LevelChunk chunk) {
-				capture(session, (ClientLevel) event.getLevel(), chunk);
+			session.captures.remove(key);
+			if (session.capture != null && session.capture.key == key && !session.capture.finished) {
+				session.capture.discard = true;
 			}
 			session.loaded.remove(key);
-			if (session.updates.contains(key)) {
-				submitUpdates(session, (ClientLevel) event.getLevel(), List.of(key));
-			}
 		}
 	}
 
@@ -177,34 +271,27 @@ public final class DynamicModels {
 		if (!Config.ENABLED.get()) {
 			return;
 		}
-		var captures = session.captures.iterator();
-		long stop = System.nanoTime() + 4_000_000;
-		for (int i = 0; i < CAPTURE_BATCH && captures.hasNext() && (i == 0 || System.nanoTime() < stop); i++) {
-			long key = captures.next();
-			captures.remove();
-			LevelChunk chunk = loadedChunk(level, key);
-			if (chunk != null) {
-				capture(session, level, chunk);
-			} else {
-				session.loaded.remove(key);
-			}
-		}
-		if (session.ticks % 20 == 0 && !session.updates.isEmpty()) {
-			List<Long> batch = new ArrayList<>();
+		captureSlice(session, level);
+		if (session.ticks % 5 == 0 && !session.updates.isEmpty()) {
+			List<Long> batch = new ArrayList<>(UPDATE_BATCH);
+			List<Long> retries = new ArrayList<>(UPDATE_BATCH);
 			var updates = session.updates.iterator();
 			while (updates.hasNext() && batch.size() < UPDATE_BATCH) {
 				long key = updates.next();
 				Snapshot snapshot = session.snapshots.getIfPresent(key);
-				if (snapshot == null || snapshot.applied || !session.loaded.contains(key)) {
+				if (snapshot == null || snapshot.applied) {
 					updates.remove();
-				} else if (session.ticks >= snapshot.retryAt) {
+				} else if (!session.loaded.contains(key) || session.ticks >= snapshot.retryAt) {
 					updates.remove();
 					batch.add(key);
-					snapshot.retryAt = session.ticks + snapshot.retryDelay;
-					snapshot.retryDelay = Math.min(snapshot.retryDelay * 2, 400);
+					if (session.loaded.contains(key)) {
+						retries.add(key);
+						snapshot.retryAt = session.ticks + snapshot.retryDelay;
+						snapshot.retryDelay = Math.min(snapshot.retryDelay * 2, 400);
+					}
 				}
 			}
-			session.updates.addAll(batch);
+			session.updates.addAll(retries);
 			submitUpdates(session, level, batch);
 		}
 	}
@@ -213,6 +300,9 @@ public final class DynamicModels {
 		CANDIDATES.clear();
 		Session session = active;
 		if (session != null) {
+			if (session.capture != null) {
+				session.capture.discard = true;
+			}
 			session.captures.addAll(session.loaded);
 		}
 	}
@@ -235,74 +325,90 @@ public final class DynamicModels {
 			&& GATHERS_MODEL_DATA.get(Minecraft.getInstance().getBlockRenderer().getBlockModel(s).getClass()));
 	}
 
-	private static void capture(Session session, ClientLevel level, LevelChunk chunk) {
-		if (!Config.ENABLED.get()) {
+	private static void captureSlice(Session session, ClientLevel level) {
+		if (session.capture == null && session.captures.isEmpty()) {
 			return;
 		}
-		Long2ObjectMap<Appearance> models = new Long2ObjectOpenHashMap<>();
-		Set<String> payloads = new HashSet<>();
-		int weight = 64;
-		BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
-		ChunkPos chunkPos = chunk.getPos();
-		LevelChunkSection[] sections = chunk.getSections();
-		capture:
-		for (int section = 0; section < sections.length; section++) {
-			LevelChunkSection blocks = sections[section];
-			if (blocks.hasOnlyAir() || !blocks.maybeHas(DynamicModels::candidate)) {
+		long start = System.nanoTime();
+		if (session.captureAfter != 0 && start - session.captureAfter < 0) {
+			return;
+		}
+		// Catch-up ticks in a single frame share this budget.
+		session.captureAfter = start + CAPTURE_INTERVAL_NANOS;
+		long deadline = start + CAPTURE_BUDGET_NANOS;
+		while (System.nanoTime() - deadline < 0) {
+			Capture capture = session.capture;
+			if (capture == null) {
+				var captures = session.captures.iterator();
+				if (!captures.hasNext()) {
+					return;
+				}
+				capture = new Capture(captures.next());
+				captures.remove();
+				session.capture = capture;
+			}
+			if (capture.encoding != null) {
+				if (!capture.encoding.isDone()) {
+					return;
+				}
+				try {
+					capture.encoding.join();
+				} catch (CompletionException error) {
+					DynamicModel.reportInvalid("Could not finish saving the LOD models at " + new ChunkPos(capture.key), error);
+					capture.discard = true;
+				}
+				capture.encoding = null;
+			}
+			if (capture.discard || capture.finished || capture.tooLarge) {
+				if (!capture.discard) {
+					publish(session, capture);
+				}
+				session.capture = null;
 				continue;
 			}
-			int bottomY = chunk.getSectionYFromSectionIndex(section) << 4;
-			for (int y = 0; y < 16; y++) {
-				for (int z = 0; z < 16; z++) {
-					for (int x = 0; x < 16; x++) {
-						BlockState state = blocks.getBlockState(x, y, z);
-						if (candidate(state)) {
-							pos.set(chunkPos.getMinBlockX() + x, bottomY + y, chunkPos.getMinBlockZ() + z);
-							Appearance model = capture(level, pos, state);
-							if (model != null) {
-								int addedWeight = 48 + (payloads.add(model.payload()) ? 64 + model.payload().length() : 0);
-								if (weight + addedWeight > MAX_CHUNK_SNAPSHOT_WEIGHT) {
-									if (!session.reportedOversize) {
-										session.reportedOversize = true;
-										Farwheel.LOGGER.warn("Dynamic model snapshot exceeds the chunk budget at {}; remaining blocks use their base models", chunkPos);
-									}
-									break capture;
-								}
-								weight += addedWeight;
-								models.put(pos.asLong(), model);
-							}
-						}
-					}
-				}
+			LevelChunk chunk = loadedChunk(level, capture.key);
+			if (chunk == null) {
+				session.loaded.remove(capture.key);
+				session.capture = null;
+				continue;
 			}
-		}
-		long key = chunkPos.toLong();
-		Snapshot previous = session.snapshots.getIfPresent(key);
-		if (previous == null ? !models.isEmpty() : !previous.models.equals(models)) {
-			session.snapshots.put(key, new Snapshot(models, weight));
-			session.updates.add(key);
-		} else if (previous != null && !previous.applied) {
-			session.updates.add(key);
+			if (capture.read(level, chunk, deadline)) {
+				return;
+			}
 		}
 	}
 
-	private static Appearance capture(ClientLevel level, BlockPos.MutableBlockPos position, BlockState state) {
+	private static void publish(Session session, Capture capture) {
+		if (capture.tooLarge && !session.reportedOversize) {
+			session.reportedOversize = true;
+			Farwheel.LOGGER.warn("Dynamic model snapshot exceeds the chunk budget at {}; remaining blocks use their base models", new ChunkPos(capture.key));
+		}
+		Snapshot previous = session.snapshots.getIfPresent(capture.key);
+		if (previous == null ? !capture.models.isEmpty() : !previous.models.equals(capture.models)) {
+			session.snapshots.put(capture.key, new Snapshot(capture.models, capture.weight));
+			session.updates.add(capture.key);
+		} else if (previous != null && !previous.applied) {
+			session.updates.add(capture.key);
+		}
+	}
+
+	private static @Nullable List<SavedModel.Surface> sample(ClientLevel level, BlockPos.MutableBlockPos position, BlockState state) {
 		BlockPos pos = position.immutable();
 		try {
 			BakedModel model = Minecraft.getInstance().getBlockRenderer().getBlockModel(state);
 			ModelData modelData = model.getModelData(level, pos, state, level.getModelData(pos));
 			if (modelData == ModelData.EMPTY) {
-				return null;
+				return List.of();
 			}
 			List<Quad> quads = ModelOverride.capture(level, pos, state, model, modelData, state.hasBlockEntity() ? level.getBlockEntity(pos) : null);
-			if (quads.isEmpty()) {
+			if (quads == null) {
 				return null;
 			}
-			String payload = SavedModel.encode(quads.stream().map(SavedModel.Surface::of).toList());
-			return new Appearance(state, PAYLOADS.intern(payload));
-		} catch (IOException | RuntimeException error) {
+			return quads.isEmpty() || quads.size() > SavedModel.MAX_QUADS
+				? List.of() : quads.stream().map(SavedModel.Surface::of).toList();
+		} catch (RuntimeException error) {
 			DynamicModel.reportInvalid("Could not capture the LOD model for " + state + " at " + pos, error);
-			return null;
+			return List.of();
 		}
 	}
 

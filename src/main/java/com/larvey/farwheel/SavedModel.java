@@ -12,6 +12,7 @@ import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.List;
 import java.util.zip.DeflaterOutputStream;
@@ -22,7 +23,7 @@ final class SavedModel {
 	static final String MARKER = "|farwheel:1|";
 	// DH writes the whole block+biome entry with DataOutputStream.writeUTF.
 	static final int MAX_PAYLOAD_LENGTH = 32_000;
-	private static final int MAX_QUADS = 512;
+	static final int MAX_QUADS = 512;
 	private static final int MAX_RESOURCE_LENGTH = 512;
 	private static final EDhApiDirection[] SIDES = EDhApiDirection.values();
 	private static final Quad.Alpha[] ALPHA_MODES = Quad.Alpha.values();
@@ -36,6 +37,24 @@ final class SavedModel {
 
 		Quad withSprite(TextureAtlasSprite texture) {
 			return new Quad(corners, uvs, texture, color, cull, List.of(), alpha, cornerColors);
+		}
+
+		@Override
+		public boolean equals(Object obj) {
+			return this == obj || obj instanceof Surface other && color == other.color && cull == other.cull && alpha == other.alpha
+				&& atlas.equals(other.atlas) && sprite.equals(other.sprite) && Arrays.equals(corners, other.corners)
+				&& Arrays.equals(uvs, other.uvs) && Arrays.equals(cornerColors, other.cornerColors);
+		}
+
+		@Override
+		public int hashCode() {
+			int hash = 31 * atlas.hashCode() + sprite.hashCode();
+			hash = 31 * hash + color;
+			hash = 31 * hash + (cull == null ? 0 : cull.ordinal() + 1);
+			hash = 31 * hash + alpha.ordinal();
+			hash = 31 * hash + Arrays.hashCode(corners);
+			hash = 31 * hash + Arrays.hashCode(uvs);
+			return 31 * hash + Arrays.hashCode(cornerColors);
 		}
 	}
 

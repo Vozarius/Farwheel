@@ -18,14 +18,21 @@ import net.neoforged.fml.ModList;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.locks.ReentrantLock;
 
 /** Fakes a Flywheel context so we can grab a visual's instances */
 public class VisualRecorder {
+	private static final ReentrantLock VISUALIZER_LOCK = new ReentrantLock();
 	public final List<Instance> instances = new ArrayList<>();
 	public final List<Model> models = new ArrayList<>();
+	private boolean deferred;
 
 	/** Builds the visual and saves every instance and its model */
 	public VisualRecorder(BlockState blockState, BlockEntity blockEntity) {
+		this(blockState, blockEntity, true);
+	}
+
+	VisualRecorder(BlockState blockState, BlockEntity blockEntity, boolean wait) {
 		Vec3i origin = blockEntity == null ? Vec3i.ZERO : blockEntity.getBlockPos();
 		VisualizationContext context = new VisualizationContext() {
 			@Override
@@ -73,9 +80,17 @@ public class VisualRecorder {
 			@SuppressWarnings("unchecked")
 			BlockEntityVisualizer<BlockEntity> visualizer = (BlockEntityVisualizer<BlockEntity>) VisualizerRegistry.getVisualizer(blockEntity.getType());
 			if (visualizer != null) {
-				// DH builds on multiple threads, so one visual at a time
-				synchronized (VisualRecorder.class) {
+				// DH workers serialize visual creation. The client can retry on its next capture slice.
+				if (wait) {
+					VISUALIZER_LOCK.lock();
+				} else if (!VISUALIZER_LOCK.tryLock()) {
+					deferred = true;
+					return;
+				}
+				try {
 					visualizer.createVisual(context, blockEntity, 0);
+				} finally {
+					VISUALIZER_LOCK.unlock();
 				}
 			}
 		}
@@ -83,5 +98,9 @@ public class VisualRecorder {
 		if (ModList.get().isLoaded("create")) {
 			CreateFixes.addParts(context.instancerProvider(), blockState);
 		}
+	}
+
+	boolean deferred() {
+		return deferred;
 	}
 }

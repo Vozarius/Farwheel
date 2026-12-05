@@ -34,11 +34,12 @@ public final class DynamicModel {
 	}
 
 	record Rendered(List<DhApiModelQuad> quads, int[][] faces, int color) {}
+	private record VariantKey(IBlockStateWrapper base, String payload) {}
 
 	// Palette entries may outlive this cache in DH, so eviction never changes their identity.
-	private static final Cache<String, IBlockStateWrapper> WRAPPERS = CacheBuilder.newBuilder()
+	private static final Cache<VariantKey, IBlockStateWrapper> WRAPPERS = CacheBuilder.newBuilder()
 		.maximumWeight(8 * 1024 * 1024)
-		.weigher((String key, IBlockStateWrapper value) -> 128 + key.length() * 2)
+		.weigher((VariantKey key, IBlockStateWrapper value) -> 192 + key.base().getSerialString().length() * 2 + key.payload().length() * 4)
 		.build();
 	private static final Map<ResourceLocation, WeakReference<TextureAtlas>> ATLASES = new HashMap<>();
 	private static final Cache<String, Rendered> RENDERED = newRenderedCache(16 * 1024 * 1024);
@@ -91,8 +92,7 @@ public final class DynamicModel {
 			|| payload.isEmpty() || payload.length() > SavedModel.MAX_PAYLOAD_LENGTH) {
 			return base;
 		}
-		String serial = base.getSerialString() + SavedModel.MARKER + payload;
-		return WRAPPERS.asMap().computeIfAbsent(serial, key -> {
+		return WRAPPERS.asMap().computeIfAbsent(new VariantKey(base, payload), key -> {
 			try {
 				var rules = new DhApiBlockStateWrapperCreatedEvent.EventParam(base);
 				rules.setAllowApiModelOverride(true);
@@ -100,7 +100,7 @@ public final class DynamicModel {
 				rules.setOpacity(base.getOpacity());
 				rules.setBlockMaterial(EDhApiBlockMaterial.getFromIndex(base.getMaterialId()));
 				IBlockStateWrapper wrapper = (IBlockStateWrapper) CONSTRUCTOR.get(base.getClass()).newInstance(blockState, level, rules);
-				((State) wrapper).farwheel$setModel(base, key, payload);
+				((State) wrapper).farwheel$setModel(base, base.getSerialString() + SavedModel.MARKER + payload, payload);
 				return wrapper;
 			} catch (ReflectiveOperationException | RuntimeException error) {
 				reportInvalid("Could not create a dynamic LOD state for " + blockState, error);

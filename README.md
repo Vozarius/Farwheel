@@ -37,7 +37,7 @@ A compatibility layer between Flywheel model rendering and Distant Horizons bloc
 
 ### Dynamic materials
 
-Farwheel samples the client model at the block's actual position, using its model data, render layers, sprites, UVs and tint. The same path handles materials supplied by Minecraft, Create, other mods and resource packs. Copycats+ and Create are optional at runtime.
+Farwheel samples the client model at the block's actual position, using its model data, render layers, sprites, UVs and tint. Sampling runs in short client time slices and compression runs on a worker. Identical geometry and materials reuse the same encoded appearance. The same path handles materials supplied by Minecraft, Create, other mods and resource packs. Copycats+ and Create are optional at runtime.
 
 Distant Horizons stores each captured appearance in its existing block-state palette. Identical appearances can share an entry, and changing a material queues a chunk update even when the Minecraft block state stays the same. Existing LODs acquire dynamic materials when their chunks are seen again. Farwheel evicts older baked appearances from its bounded cache and can bake them again from the palette on demand. A resource reload rebuilds the LOD textures from the current atlases and recaptures loaded chunks. Changes to model geometry or to the selection of connected textures are captured when the block is next loaded. Farwheel uses the base model when capture is unavailable or a model exceeds the palette entry limits.
 

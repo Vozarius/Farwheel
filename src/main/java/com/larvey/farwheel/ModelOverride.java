@@ -34,6 +34,7 @@ import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.neoforged.fml.ModList;
 import net.neoforged.neoforge.client.model.data.ModelData;
+import org.jetbrains.annotations.Nullable;
 import org.joml.Matrix4f;
 import org.joml.Vector2f;
 import org.joml.Vector3f;
@@ -82,7 +83,7 @@ public class ModelOverride extends DhApiBlockModelOverrideEvent {
 		}
 		List<DhApiModelQuad> modelQuads;
 		synchronized (DhQuads.ATLAS_LOCK) {
-			addVisualQuads(quads, blockState, blockEntity, model, modelData);
+			addVisualQuads(quads, new VisualRecorder(blockState, blockEntity), model, modelData);
 			fixCreateQuads(blockState, quads);
 			modelQuads = mergeIfAllowed(blockState, quads).stream().map(DhQuads::modelQuad).toList();
 		}
@@ -90,7 +91,7 @@ public class ModelOverride extends DhApiBlockModelOverrideEvent {
 	}
 
 	/** Uses the same seed, model data and layer queries as the normal chunk renderer. */
-	static List<Quad> capture(BlockAndTintGetter view, BlockPos pos, BlockState state, BakedModel model, ModelData data, BlockEntity entity) {
+	static @Nullable List<Quad> capture(BlockAndTintGetter view, BlockPos pos, BlockState state, BakedModel model, ModelData data, BlockEntity entity) {
 		List<Quad> quads = new ArrayList<>();
 		if (state.getRenderShape() == RenderShape.MODEL) {
 			long seed = state.getSeed(pos);
@@ -99,7 +100,11 @@ public class ModelOverride extends DhApiBlockModelOverrideEvent {
 				addBakedQuads(quads, state, model, data, view, pos, layer, random, seed);
 			}
 		}
-		addVisualQuads(quads, state, entity, model, data);
+		VisualRecorder recorder = new VisualRecorder(state, entity, false);
+		if (recorder.deferred()) {
+			return null;
+		}
+		addVisualQuads(quads, recorder, model, data);
 		fixCreateQuads(state, quads);
 		return quads;
 	}
@@ -109,8 +114,9 @@ public class ModelOverride extends DhApiBlockModelOverrideEvent {
 		Quad.Alpha alpha = layer == null ? Quad.Alpha.LEGACY
 			: layer == RenderType.solid() ? Quad.Alpha.OPAQUE
 			: layer == RenderType.cutout() || layer == RenderType.cutoutMipped() ? Quad.Alpha.CUTOUT : Quad.Alpha.TRANSLUCENT;
-		QuadTint tint = view == null ? null : new QuadTint();
+		QuadTint tint = null;
 		for (Direction side : SIDES) {
+			EDhApiDirection sideCull = side == null ? null : EDhApiDirection.valueOf(side.name());
 			random.setSeed(seed);
 			for (BakedQuad baked : model.getQuads(state, side, random, data, layer)) {
 				Vector3f[] corners = new Vector3f[4];
@@ -122,25 +128,35 @@ public class ModelOverride extends DhApiBlockModelOverrideEvent {
 					corners[corner] = new Vector3f(Float.intBitsToFloat(vertices[vertex]), Float.intBitsToFloat(vertices[vertex + 1]), Float.intBitsToFloat(vertices[vertex + 2]));
 					uvs[corner] = new Vector2f(sprite.getUOffset(Float.intBitsToFloat(vertices[vertex + 4])), sprite.getVOffset(Float.intBitsToFloat(vertices[vertex + 5])));
 				}
-				EDhApiDirection cull = side == null ? (view == null ? DhQuads.cullSide(corners) : null) : EDhApiDirection.valueOf(side.name());
-				if (tint == null) {
+				EDhApiDirection cull = side == null && view == null ? DhQuads.cullSide(corners) : sideCull;
+				if (view == null) {
 					int color = baked.isTinted() ? FastColor.ARGB32.opaque(Minecraft.getInstance().getBlockColors().getColor(state, null, null, baked.getTintIndex())) : -1;
 					quads.add(new Quad(corners, uvs, sprite, color, cull));
 				} else {
-					int color = tint.resolve(baked, state, view, pos);
-					int[] colors = new int[4];
-					for (int i = 0; i < 4; i++) {
-						colors[i] = FastColor.ARGB32.multiply(color, FastColor.ABGR32.fromArgb32(vertices[i * 8 + 3]));
+					int color = -1;
+					if (baked.isTinted()) {
+						if (tint == null) {
+							tint = new QuadTint();
+						}
+						color = tint.resolve(baked, state, view, pos);
 					}
-					boolean uniform = colors[0] == colors[1] && colors[0] == colors[2] && colors[0] == colors[3];
-					quads.add(new Quad(corners, uvs, sprite, colors[0], cull, List.of(), alpha, uniform ? null : colors));
+					int first = FastColor.ARGB32.multiply(color, FastColor.ABGR32.fromArgb32(vertices[3]));
+					int[] colors = null;
+					if (vertices[3] != vertices[11] || vertices[3] != vertices[19] || vertices[3] != vertices[27]) {
+						int second = FastColor.ARGB32.multiply(color, FastColor.ABGR32.fromArgb32(vertices[11]));
+						int third = FastColor.ARGB32.multiply(color, FastColor.ABGR32.fromArgb32(vertices[19]));
+						int fourth = FastColor.ARGB32.multiply(color, FastColor.ABGR32.fromArgb32(vertices[27]));
+						if (first != second || first != third || first != fourth) {
+							colors = new int[]{first, second, third, fourth};
+						}
+					}
+					quads.add(new Quad(corners, uvs, sprite, first, cull, List.of(), alpha, colors));
 				}
 			}
 		}
 	}
 
-	private static void addVisualQuads(List<Quad> quads, BlockState blockState, BlockEntity blockEntity, BakedModel model, ModelData modelData) {
-		VisualRecorder recorder = new VisualRecorder(blockState, blockEntity);
+	private static void addVisualQuads(List<Quad> quads, VisualRecorder recorder, BakedModel model, ModelData modelData) {
 		if (recorder.instances.isEmpty()) {
 			return;
 		}
@@ -212,9 +228,6 @@ public class ModelOverride extends DhApiBlockModelOverrideEvent {
 		private int color;
 
 		int resolve(BakedQuad quad, BlockState state, BlockAndTintGetter view, BlockPos pos) {
-			if (!quad.isTinted()) {
-				return -1;
-			}
 			color = -1;
 			ModelBlockRendererAccess renderer = (ModelBlockRendererAccess) Minecraft.getInstance().getBlockRenderer().getModelRenderer();
 			renderer.farwheel$putQuadData(view, state, pos, this, pose, quad, 1, 1, 1, 1, 0, 0, 0, 0, 0);

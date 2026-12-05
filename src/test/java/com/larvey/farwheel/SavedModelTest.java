@@ -52,6 +52,14 @@ class SavedModelTest {
 		var colorChanged = surface("example:block/planks", 0xFFAA1122, EDhApiDirection.NORTH, Quad.Alpha.OPAQUE, null);
 		var spriteChanged = surface("example:block/slate", -1, EDhApiDirection.NORTH, Quad.Alpha.OPAQUE, null);
 		var layerChanged = surface("example:block/planks", -1, EDhApiDirection.NORTH, Quad.Alpha.TRANSLUCENT, null);
+		var uvChanged = surface("example:block/planks", -1, EDhApiDirection.NORTH, Quad.Alpha.OPAQUE, null);
+		uvChanged.uvs()[0].x = 0.125f;
+		assertEquals(original, same);
+		assertEquals(original.hashCode(), same.hashCode());
+		assertNotEquals(original, colorChanged);
+		assertNotEquals(original, spriteChanged);
+		assertNotEquals(original, layerChanged);
+		assertNotEquals(original, uvChanged);
 		String key = SavedModel.encode(List.of(original));
 		assertEquals(key, SavedModel.encode(List.of(same)));
 		assertNotEquals(key, SavedModel.encode(List.of(colorChanged)));
